@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 const root = dirname(fileURLToPath(import.meta.url))
 const checking = process.argv.includes('--check')
 const MAX_WASM = 20 << 20
-const MAX_ABI = 3
+const MAX_ABI = 4
 const TYPES = { 'image/svg+xml': 'svg', 'image/png': 'png', 'image/webp': 'webp', 'image/jpeg': 'jpg' }
 
 /** Описание плагина из его же файла. Ни сети, ни диска у него здесь нет */

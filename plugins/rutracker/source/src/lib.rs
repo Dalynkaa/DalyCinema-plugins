@@ -6,7 +6,12 @@ use dalycinema_plugin::*;
 const DEFAULT_MIRROR: &str = "rutracker.org";
 const MIRRORS: [&str; 3] = ["rutracker.org", "rutracker.net", "rutracker.nl"];
 const DEFAULT_MAX_VARIANTS: usize = 3;
-const MAX_ALLOWED_VARIANTS: usize = 5;
+const MAX_ALLOWED_VARIANTS: usize = 8;
+const MAX_SEARCH_PAGES: u32 = 3;
+const MAX_SEARCH_REQUESTS: usize = 40;
+const PAGE_SIZE: usize = 50;
+const CAPTCHA_SELECTOR: &str = "input[name='cap_sid'], input[name^='cap_code'], img[src*='captcha'], \
+    iframe[src*='captcha'], .cf-turnstile, [data-sitekey], script[src*='challenges.cloudflare.com']";
 
 struct RuTracker;
 
@@ -20,7 +25,9 @@ impl Plugin for RuTracker {
             .icon(include_bytes!("icon.svg"))
             .categories(&["Раздачи"])
             .changelog(
-                "**2.0.0** — переход на договор 3:\n\
+                "**2.1.0** — договор 4: потоковая выдача `found`, чтение до 3 страниц поиска, \
+                 распознавание изменившейся вёрстки и проверок Cloudflare Turnstile.\n\n\
+                 **2.0.0** — переход на договор 3:\n\
                  - личный вход для каждого пользователя в «Настройки → Плагины» (логин и пароль или файл cookies.txt / строка Cookie из браузера);\n\
                  - персональные настройки сортировки, разделов, фильтра видео и способа скачивания;\n\
                  - чтение сведений со страницы раздачи (`inspect`: разрешение, языки аудио и субтитров, студии озвучки);\n\
@@ -152,44 +159,65 @@ impl Plugin for RuTracker {
             return Self::latest(1);
         }
 
-        let mut requests = Vec::with_capacity(terms.len());
-        for term in &terms {
-            requests.push(build_search_request(&cfg, term, cfg.sort.code(), 1));
-        }
-
-        let responses = if requests.len() == 1 {
-            vec![Ok(requests.remove(0).send()?)]
-        } else {
-            fetch_all(requests)?
-        };
+        let mut turn: Vec<(String, Request)> = terms
+            .into_iter()
+            .map(|term| {
+                let req = build_search_request(&cfg, &term, cfg.sort.code(), 1);
+                (term, req)
+            })
+            .collect();
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut first_err = None;
         let mut had_ok = false;
+        let mut left = MAX_SEARCH_REQUESTS;
 
-        for item in responses {
-            match item {
-                Ok(resp) => match parse_search_response(&cfg, resp) {
-                    Ok(items) => {
+        for page_num in 1..=MAX_SEARCH_PAGES {
+            turn.truncate(left);
+            if turn.is_empty() {
+                break;
+            }
+            left -= turn.len();
+
+            let batch_reqs = std::mem::take(&mut turn);
+            let (batch_terms, requests): (Vec<_>, Vec<_>) = batch_reqs.into_iter().unzip();
+            let responses = if requests.len() == 1 {
+                vec![Ok(requests.into_iter().next().expect("checked len == 1").send()?)]
+            } else {
+                fetch_all(requests)?
+            };
+
+            for (term, item) in batch_terms.into_iter().zip(responses) {
+                match item.and_then(|resp| parse_search_page(&cfg, resp, page_num == 1, false)) {
+                    Ok(parsed) => {
                         had_ok = true;
-                        for r in items {
-                            if let Some(id) = &r.id {
-                                if seen.insert(id.clone()) {
-                                    out.push(r);
-                                }
-                            } else {
-                                out.push(r);
+                        let mut fresh = Vec::new();
+                        for r in parsed.releases {
+                            if r.id.as_ref().is_none_or(|id| seen.insert(id.clone())) {
+                                fresh.push(r);
+                            }
+                        }
+                        found(&fresh);
+                        let got_fresh = !fresh.is_empty();
+                        out.extend(fresh);
+                        if got_fresh && page_num < MAX_SEARCH_PAGES {
+                            if let Some(next_url) = parsed.next_url {
+                                turn.push((term, fetch(next_url).header("Referer", cfg.url("tracker.php"))));
+                            } else if parsed.raw_rows >= PAGE_SIZE {
+                                let req = build_search_request(&cfg, &term, cfg.sort.code(), page_num + 1);
+                                turn.push((term, req));
                             }
                         }
                     }
-                    Err(e) if e.code == Some(Code::Login) => return Err(e),
-                    Err(e) if first_err.is_none() => first_err = Some(e),
-                    Err(_) => {}
-                },
-                Err(e) if e.code == Some(Code::Login) => return Err(e),
-                Err(e) if first_err.is_none() => first_err = Some(e),
-                Err(_) => {}
+                    Err(e) if e.code == Some(Code::Login) && out.is_empty() => return Err(e),
+                    Err(e) => {
+                        log(Level::Warn, format_args!("«{term}», страница {page_num}: {e}"));
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
         }
 
@@ -204,8 +232,9 @@ impl Plugin for RuTracker {
 
     fn latest(page: u32) -> Result<Vec<Release>> {
         let cfg = Config::load()?;
-        let resp = build_search_request(&cfg, "", SortOrder::Date.code(), page.max(1)).send()?;
-        parse_search_response(&cfg, resp)
+        let page = page.max(1);
+        let resp = build_search_request(&cfg, "", SortOrder::Date.code(), page).send()?;
+        parse_search_page(&cfg, resp, page == 1, true).map(|p| p.releases)
     }
 
     fn resolve(r: Release) -> Result<Link> {
@@ -322,7 +351,7 @@ fn validate_settings() -> Result<()> {
     if let Some(n) = setting::<f64>("max_variants")?
         && (!n.is_finite() || n < 1.0 || n > MAX_ALLOWED_VARIANTS as f64)
     {
-        return Err(Error::at("max_variants", "укажите число от 1 до 5"));
+        return Err(Error::at("max_variants", format!("укажите число от 1 до {MAX_ALLOWED_VARIANTS}")));
     }
     Ok(())
 }
@@ -367,7 +396,7 @@ fn parse_forums_value(v: Option<&Value>) -> Vec<String> {
 }
 
 fn has_captcha(page: &Response) -> Result<bool> {
-    page.has("input[name='cap_sid'], input[name^='cap_code'], img[src*='captcha']")
+    page.has(CAPTCHA_SELECTOR)
 }
 
 fn is_logged_in(page: &Response) -> Result<bool> {
@@ -448,18 +477,55 @@ fn build_search_request(cfg: &Config, term: &str, sort_code: &str, page: u32) ->
     post(&tracker_url).header("Referer", cfg.url("tracker.php")).charset("windows-1251").form(&form)
 }
 
-fn parse_search_response(cfg: &Config, resp: Response) -> Result<Vec<Release>> {
+struct ParsedPage {
+    releases: Vec<Release>,
+    raw_rows: usize,
+    next_url: Option<String>,
+}
+
+impl ParsedPage {
+    fn empty() -> Self {
+        Self { releases: vec![], raw_rows: 0, next_url: None }
+    }
+}
+
+fn is_empty_results(page: &Response) -> Result<bool> {
+    let cells = page.select("#tor-tbl td[colspan], td.msg-box, p.msg-box, h4.mrg_16", &[("text", "")])?;
+    Ok(cells.into_iter().filter_map(|r| r.get("text")).any(|t| {
+        let lower = t.to_lowercase();
+        lower.contains("не найдено") || lower.contains("подходящих тем")
+    }))
+}
+
+fn extract_next_page_url(page: &Response) -> Result<Option<String>> {
+    let links = page.select("a.pg, .pg-jump-menu a", &[("text", ""), ("href", "@href")])?;
+    for link in links {
+        let text = link.text("text").to_lowercase();
+        let href = link.text("href");
+        if (href.starts_with("http://") || href.starts_with("https://"))
+            && href.contains("start=")
+            && (text.contains("след") || text.contains('»'))
+        {
+            return Ok(Some(href));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_search_page(cfg: &Config, resp: Response, first_page: bool, is_latest: bool) -> Result<ParsedPage> {
     let page = resp.ok()?;
 
     if has_captcha(&page)? || is_login_page(&page)? {
         return Err(Error::login());
     }
     if !page.has("#tor-tbl")? {
-        if is_logged_in(&page)? {
-            log(Level::Warn, "таблица #tor-tbl не найдена на странице ответа RuTracker");
-            return Ok(vec![]);
+        if !is_logged_in(&page)? {
+            return Err(Error::login());
         }
-        return Err(Error::login());
+        if !is_latest && is_empty_results(&page)? {
+            return Ok(ParsedPage::empty());
+        }
+        return fail("на странице RuTracker не найдена таблица раздач #tor-tbl — возможно, изменилась вёрстка");
     }
 
     let rows = page.select(
@@ -482,8 +548,19 @@ fn parse_search_response(cfg: &Config, resp: Response) -> Result<Vec<Release>> {
         ],
     )?;
 
+    let raw_rows = rows.len();
     let filter_non_video = cfg.filter_video && cfg.forums.is_empty();
-    Ok(rows.iter().filter_map(|r| row_to_release(r, filter_non_video)).collect())
+    let releases: Vec<Release> = rows.iter().filter_map(|r| row_to_release(r, filter_non_video)).collect();
+
+    if releases.is_empty() && raw_rows == 0 && first_page {
+        if !is_latest && is_empty_results(&page)? {
+            return Ok(ParsedPage::empty());
+        }
+        return fail("на странице RuTracker нет ни раздач, ни сообщения «Не найдено» — возможно, изменилась вёрстка");
+    }
+
+    let next_url = extract_next_page_url(&page)?;
+    Ok(ParsedPage { releases, raw_rows, next_url })
 }
 
 fn row_to_release(r: &Row, filter_non_video: bool) -> Option<Release> {
@@ -663,7 +740,7 @@ fn resolve_magnet(cfg: &Config, topic_id: &str, title: &str) -> Result<Link> {
     if let Some(hash) = extract_info_hash(&page)? {
         let mut magnet = format!("magnet:?xt=urn:btih:{hash}");
         if !title.trim().is_empty() {
-            magnet.push_str(&format!("&dn={}", url_encode(title.trim())));
+            magnet.push_str(&format!("&dn={}", encode(title.trim())));
         }
         return Ok(Link::Magnet(magnet));
     }
@@ -672,18 +749,6 @@ fn resolve_magnet(cfg: &Config, topic_id: &str, title: &str) -> Result<Link> {
         return Err(Error::login());
     }
     fail("на странице раздачи не найдена magnet-ссылка")
-}
-
-fn url_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn extract_info_hash(page: &Response) -> Result<Option<String>> {
@@ -704,7 +769,7 @@ fn extract_info_hash(page: &Response) -> Result<Option<String>> {
 }
 
 fn html_has_captcha(html: &str) -> bool {
-    select(html, "input[name='cap_sid'], input[name^='cap_code'], img[src*='captcha']", &[]).is_ok_and(|rows| !rows.is_empty())
+    select(html, CAPTCHA_SELECTOR, &[]).is_ok_and(|rows| !rows.is_empty())
 }
 
 fn html_is_login(html: &str) -> bool {
@@ -1185,7 +1250,7 @@ mod tests {
     fn about_is_valid() {
         let a = RuTracker::about();
         assert_eq!(a.key, "rutracker");
-        assert_eq!(a.version, "2.0.0");
+        assert_eq!(a.version, "2.1.0");
         assert_eq!(a.provides, vec![Can::Indexer]);
         assert!(a.icon.as_deref().is_some_and(|i| i.starts_with("data:image/svg+xml;base64,")));
         assert_eq!(a.categories, vec!["Раздачи"]);
@@ -1208,6 +1273,8 @@ mod tests {
         let mirror = a.settings.iter().find(|s| s.key == "mirror").expect("mirror setting");
         assert!(!mirror.personal, "mirror stays admin-configured");
 
+        let max_variants = a.settings.iter().find(|x| x.key == "max_variants").expect("max_variants");
+        assert_eq!(max_variants.max, Some(8.0));
         for personal_key in ["sort", "only_open", "filter_video", "forums", "max_variants", "download"] {
             let s = a.settings.iter().find(|x| x.key == personal_key).expect(personal_key);
             assert!(s.personal, "setting {personal_key} must be personal");
@@ -1268,6 +1335,12 @@ mod tests {
             .password("анна", "тайна")
             .page("https://rutracker.org/forum/login.php", captcha_html);
         let err = captcha.login::<RuTracker>(None).unwrap_err();
+        assert!(err.text.contains("вы не робот") && err.text.contains("cookie"));
+
+        let turnstile = Host::new()
+            .password("анна", "тайна")
+            .page("https://rutracker.org/forum/login.php", r#"<div class="cf-turnstile"></div>"#);
+        let err = turnstile.login::<RuTracker>(None).unwrap_err();
         assert!(err.text.contains("вы не робот") && err.text.contains("cookie"));
 
         let forbidden = Host::new()
@@ -1339,6 +1412,13 @@ mod tests {
         let err = captcha_host.run(|| RuTracker::search(Query { words: vec!["маяк".into()], ..Query::default() })).unwrap_err();
         assert_eq!(err, Error::login());
 
+        let turnstile_host = Host::new().page(
+            "https://rutracker.org/forum/tracker.php",
+            r#"<div class="cf-turnstile" data-sitekey="abc"></div>"#,
+        );
+        let err = turnstile_host.run(|| RuTracker::search(Query { words: vec!["маяк".into()], ..Query::default() })).unwrap_err();
+        assert_eq!(err, Error::login());
+
         let status_403 = Host::new().answer("https://rutracker.org/forum/tracker.php", 403, b"challenge");
         let err = status_403.run(|| RuTracker::search(Query { words: vec!["маяк".into()], ..Query::default() })).unwrap_err();
         assert_eq!(err.code, Some(Code::Login));
@@ -1366,6 +1446,58 @@ mod tests {
         let second = host.run(|| RuTracker::latest(3)).unwrap();
         assert_eq!(second.len(), 2);
         assert_eq!(host.asked()[1].url, "https://rutracker.org/forum/tracker.php?start=100");
+    }
+
+    #[test]
+    fn search_streams_via_found_and_follows_next_page() {
+        let page1_html = format!(
+            r#"{SAMPLE_SEARCH_HTML}<div class="pg-jump-menu"><a class="pg" href="tracker.php?search_id=abc&amp;start=50">След.</a></div>"#
+        );
+        let page2_html = SECOND_SEARCH_HTML;
+
+        let host = Host::new()
+            .page("https://rutracker.org/forum/tracker.php", page1_html)
+            .page("https://rutracker.org/forum/tracker.php?search_id=abc&start=50", page2_html);
+        let items = host.run(|| RuTracker::search(Query { words: vec!["Северный ветер".into()], ..Query::default() })).unwrap();
+
+        assert_eq!(host.asked().len(), 2);
+        assert_eq!(host.asked()[1].url, "https://rutracker.org/forum/tracker.php?search_id=abc&start=50");
+        assert_eq!(items.len(), 3);
+
+        let shown = host.shown();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].len(), 2);
+        assert_eq!(shown[1].len(), 1);
+        assert_eq!(shown[1][0].id.as_deref(), Some("999111"));
+    }
+
+    #[test]
+    fn search_distinguishes_empty_from_broken_layout() {
+        let not_found_html = r#"
+        <html><body>
+          <div id="logged-in-username">anna</div>
+          <table id="tor-tbl"><tbody><tr><td class="row1 pad_10 tCenter" colspan="10">Не найдено</td></tr></tbody></table>
+        </body></html>
+        "#;
+        let not_found = Host::new().page("https://rutracker.org/forum/tracker.php", not_found_html);
+        let res = not_found.run(|| RuTracker::search(Query { words: vec!["несуществующий".into()], ..Query::default() })).unwrap();
+        assert!(res.is_empty());
+
+        let broken_no_table = Host::new().page("https://rutracker.org/forum/tracker.php", SIGNED_IN_INDEX_HTML);
+        let err = broken_no_table.run(|| RuTracker::search(Query { words: vec!["маяк".into()], ..Query::default() })).unwrap_err();
+        assert_eq!(err.code, None);
+        assert!(err.text.contains("#tor-tbl"));
+
+        let broken_rows_html = r#"
+        <html><body>
+          <div id="logged-in-username">anna</div>
+          <table id="tor-tbl"><tbody><tr><td>Неизвестная новая вёрстка</td></tr></tbody></table>
+        </body></html>
+        "#;
+        let broken_rows = Host::new().page("https://rutracker.org/forum/tracker.php", broken_rows_html);
+        let err = broken_rows.run(|| RuTracker::search(Query { words: vec!["маяк".into()], ..Query::default() })).unwrap_err();
+        assert_eq!(err.code, None);
+        assert!(err.text.contains("вёрстка"));
     }
 
     #[test]
@@ -1459,7 +1591,7 @@ mod tests {
     fn wire_roundtrip() {
         let (about, _) = wire::reply(&glue::describe::<RuTracker>()).unwrap();
         assert_eq!(about["key"], "rutracker");
-        assert_eq!(about["version"], "2.0.0");
+        assert_eq!(about["version"], "2.1.0");
         assert!(about["signIn"]["ways"].as_array().unwrap().len() == 2);
 
         let guest = Host::new().page("https://rutracker.org/forum/index.php", LOGIN_FORM_HTML);
