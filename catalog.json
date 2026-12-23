@@ -1,0 +1,136 @@
+{
+  "name": "DalyCinema",
+  "plugins": [
+    {
+      "key": "blender-films",
+      "name": "Открытые фильмы Blender",
+      "description": "Полка с мультфильмами, которые студия Blender выпустила под свободной лицензией",
+      "author": "DalyCinema",
+      "icon": "plugins/blender-films/icon.svg",
+      "screenshots": [],
+      "links": {
+        "site": "https://studio.blender.org/films/",
+        "source": null,
+        "support": null
+      },
+      "categories": [
+        "Полки"
+      ],
+      "provides": [
+        "shelves"
+      ],
+      "hosts": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "plugins/blender-films/blender-films-1.0.0.wasm",
+          "sha256": "e1865e0b26b97297f77fcb20fa426b5d37b7dc21282a1f6364e06a46981df5af",
+          "size": 281844,
+          "date": "2026-12-23"
+        }
+      ]
+    },
+    {
+      "key": "internet-archive",
+      "name": "Internet Archive",
+      "description": "Старое кино, которое стало общественным достоянием: раздачи, описания и обложки",
+      "author": "DalyCinema",
+      "icon": "plugins/internet-archive/icon.svg",
+      "screenshots": [],
+      "links": {
+        "site": "https://archive.org/details/feature_films",
+        "source": null,
+        "support": null
+      },
+      "changelog": "**1.1.0** — описания и обложки фильмов архива.",
+      "license": "Описания и обложки — от тех, кто выложил фильм; условия указаны на его странице в архиве",
+      "categories": [
+        "Раздачи",
+        "Информация"
+      ],
+      "provides": [
+        "indexer",
+        "metadata"
+      ],
+      "hosts": [
+        "archive.org",
+        "*.archive.org"
+      ],
+      "versions": [
+        {
+          "version": "1.1.0",
+          "url": "plugins/internet-archive/internet-archive-1.1.0.wasm",
+          "sha256": "112df868f56af593d8ffb62934972eb0d240ef43226adf930b5fb9cbe1c959fe",
+          "size": 326976,
+          "date": "2026-12-23"
+        }
+      ]
+    },
+    {
+      "key": "ntfy",
+      "name": "ntfy",
+      "description": "Новые серии, заявки и неполадки — уведомлением на телефон",
+      "author": "DalyCinema",
+      "icon": "plugins/ntfy/icon.svg",
+      "screenshots": [],
+      "links": {
+        "site": "https://ntfy.sh",
+        "source": null,
+        "support": null
+      },
+      "categories": [
+        "Уведомления"
+      ],
+      "provides": [
+        "events"
+      ],
+      "hosts": [
+        "ntfy.sh"
+      ],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "plugins/ntfy/ntfy-1.0.0.wasm",
+          "sha256": "b78c3aa62071571993c58918b3d510f2a7af2aae74a0e996a4d34f956e1c453a",
+          "size": 294230,
+          "date": "2026-12-23"
+        }
+      ]
+    },
+    {
+      "key": "wikidata",
+      "name": "Викиданные",
+      "description": "Названия, даты, люди и страны из Викиданных, рассказ — из Википедии. Без ключа",
+      "author": "DalyCinema",
+      "icon": "plugins/wikidata/icon.svg",
+      "screenshots": [],
+      "links": {
+        "site": "https://www.wikidata.org",
+        "source": null,
+        "support": null
+      },
+      "license": "Викиданные — CC0. Рассказы из Википедии — CC BY-SA 4.0, картинки — на условиях, указанных на Викискладе",
+      "categories": [
+        "Информация"
+      ],
+      "provides": [
+        "metadata"
+      ],
+      "hosts": [
+        "www.wikidata.org",
+        "*.wikipedia.org",
+        "commons.wikimedia.org",
+        "upload.wikimedia.org"
+      ],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "plugins/wikidata/wikidata-1.0.0.wasm",
+          "sha256": "b7aea44712a1ce6c4e9e77b403a6c1b89608f1a53c4d5086f383547bcc783549",
+          "size": 410917,
+          "date": "2026-12-23"
+        }
+      ]
+    }
+  ]
+}
